@@ -4401,17 +4401,60 @@ function settleTermPageAfterSameGroupSwitch(layout) {
   }
 }
 
+/**
+ * Give a term that changes roles fresh SVG text. In particular, do not reuse
+ * the glyph layout of a Roobert sibling as the Secolo title (or the reverse).
+ * The normal page render also creates new text nodes with explicit sizes.
+ */
+function replaceSameGroupTermText(wrap, term, displayFont) {
+  const previous = wrap?.querySelector(".sun-term");
+  if (!previous || !term) return previous;
+
+  stopLetterShuffle(previous);
+  const textEl = document.createElementNS(SVG_NS, "text");
+  textEl.setAttribute("class", "sun-term");
+  textEl.setAttribute("x", previous.getAttribute("x") ?? "0");
+  textEl.setAttribute("y", previous.getAttribute("y") ?? "0");
+  textEl.setAttribute(
+    "text-anchor",
+    focusState?.textAnchor ?? previous.getAttribute("text-anchor") ?? "start"
+  );
+  textEl.setAttribute(
+    "dominant-baseline",
+    previous.getAttribute("dominant-baseline") ?? "alphabetic"
+  );
+  textEl.textContent = applyTypographyRules(term.name);
+  if (displayFont) {
+    textEl.style.fontFamily = '"Secolo", serif';
+    textEl.style.fontSize = `${getTermPageSelectedFontSizePx()}px`;
+    textEl.style.fontWeight = "normal";
+    textEl.style.fontVariationSettings = "normal";
+  } else {
+    // Use the same explicit home size as appendRenderGroup; a demoted title
+    // must not retain its display-font metrics or depend on CSS inheritance.
+    textEl.style.fontSize = `${getHomeSunTermFontSizePx(
+      LAYOUT.fontSize,
+      currentLayout?.viewportWidth ?? getLiveViewportWidth(),
+      currentLayout?.viewportHeight ?? getLiveViewportHeight()
+    )}px`;
+  }
+  wrap.classList.toggle("is-display-font", displayFont);
+  previous.replaceWith(textEl);
+  return textEl;
+}
+
 /** A former censored sibling must become the real, visible SVG title. */
 function restoreSameGroupSelectedTitle(term) {
   const wrap = getSelectedTermWrap();
-  const textEl = wrap?.querySelector(".sun-term");
-  if (!textEl || !term) return;
+  if (!wrap || !term) return null;
 
-  stopLetterShuffle(textEl);
-  textEl.textContent = applyTypographyRules(term.name);
   wrap.classList.add("is-selected");
   wrap.classList.remove("is-switch-prev-hidden", "is-newly-censored", "is-censoring");
   wrap.removeAttribute("transform");
+  const textEl = replaceSameGroupTermText(wrap, term, true);
+  if (!textEl) return null;
+  // The selected term is anchored at the origin of the locked title row.
+  textEl.setAttribute("x", "0");
   const censor = wrap.querySelector(".sun-term-censor");
   if (censor) {
     censor.classList.remove("is-censor-uncensoring", "is-censor-write-in-return");
@@ -4419,21 +4462,21 @@ function restoreSameGroupSelectedTitle(term) {
       censor.style.removeProperty(property);
     }
   }
-  applySelectedTermDisplayFont(textEl);
   updateTermHitArea(textEl, wrap.querySelector(".sun-term-hit"), censor);
+  return textEl;
 }
 
 function instantSettleSelectedTermAfterCut(layout) {
   const group = groups[focusState?.activeIndex];
   const selectedIndex = focusState?.clickedIndex ?? -1;
   const selectedTerm = group?.terms[selectedIndex];
-  const textEl = getSelectedTermTextEl();
+  let textEl = getSelectedTermTextEl();
 
   clearTermFontScrambleOverlay();
   termPageSelectedFontSettled = true;
 
   if (textEl && selectedTerm) {
-    restoreSameGroupSelectedTitle(selectedTerm);
+    textEl = restoreSameGroupSelectedTitle(selectedTerm);
   }
 
   if (termPageInlineTermSwitch) {
@@ -4465,6 +4508,7 @@ function instantSettleSelectedTermAfterCut(layout) {
 function updateSameGroupTitleRowSelection(selectedIndex, prevSelectedIndex = -1) {
   const rayGroup = getFocusRayGroup();
   if (!rayGroup) return;
+  const group = groups[focusState?.activeIndex];
   const preserveWrapTransforms =
     termPagePreserveWrappedBlockSwitch || isTermPageSimilarBlockWrapped();
   if (prevSelectedIndex >= 0 && preserveWrapTransforms) {
@@ -4476,13 +4520,20 @@ function updateSameGroupTitleRowSelection(selectedIndex, prevSelectedIndex = -1)
     const termIndex = Number.parseInt(wrap.dataset.termIndex ?? "", 10);
     const isSelected = termIndex === selectedIndex;
     wrap.classList.toggle("is-selected", isSelected);
-    if (!isSelected) {
+    if (isSelected) {
+      replaceSameGroupTermText(wrap, group?.terms[termIndex], false);
+    } else {
+      const hadDisplayFont = wrap.classList.contains("is-display-font");
       wrap.classList.remove("is-display-font");
       const textEl = wrap.querySelector(".sun-term");
       const deferFormerSelectedFontClear =
-        preserveWrapTransforms && termIndex === prevSelectedIndex;
+        termPagePreserveWrappedBlockSwitch &&
+        Boolean(termPageCensoredWrapOffsets?.size) &&
+        termIndex === prevSelectedIndex;
       if (textEl && !deferFormerSelectedFontClear) {
-        clearSelectedTermDisplayFont(textEl);
+        if (termIndex === prevSelectedIndex || hadDisplayFont) {
+          replaceSameGroupTermText(wrap, group?.terms[termIndex], false);
+        }
       }
     }
     if (!preserveWrapTransforms || isSelected) {
@@ -13998,13 +14049,13 @@ function repackTermPageSiblingsForSwitch(newTermIndex, prevTermIndex = -1) {
         );
         const prevText = prevWrap?.querySelector(".sun-term");
         if (prevWrap && prevText && !prevWrap.classList.contains("is-selected")) {
-          prevWrap.classList.remove("is-display-font");
-          prevText.style.removeProperty("font-family");
-          prevText.style.removeProperty("font-size");
-          prevText.style.removeProperty("font-weight");
-          prevText.style.removeProperty("font-variation-settings");
+          const demotedText = replaceSameGroupTermText(
+            prevWrap,
+            group.terms[prevTermIndex],
+            false
+          );
           updateTermHitArea(
-            prevText,
+            demotedText,
             prevWrap.querySelector(".sun-term-hit"),
             prevWrap.querySelector(".sun-term-censor"),
             { forceBaselineCensor: true }
