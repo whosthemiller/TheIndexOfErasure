@@ -4472,64 +4472,154 @@ function clearSameGroupTitleSwitchAnimation() {
   const state = sameGroupTitleSwitchAnimation;
   if (!state) return;
   sameGroupTitleSwitchAnimation = null;
-  if (state.frameId != null) cancelAnimationFrame(state.frameId);
+  if (state.stepTimerId != null) window.clearTimeout(state.stepTimerId);
   if (state.timeoutId != null) window.clearTimeout(state.timeoutId);
   state.frameEl?.remove();
   viewport?.classList.remove("is-term-font-scrambling");
 }
 
-/** Draw in the same local coordinates and font as the actual settled title.
- * The real title stays in the DOM for measurements; it is merely transparent.
- * A new SVG node is used for each step, avoiding stale glyph layouts in Gecko.
+/**
+ * Match the old typewriter's fixed-width glyph cells. Use the original title's
+ * own SVG advances, normalized to its actual box: scramble glyphs can change
+ * inside a cell but cannot push the next cell or the related terms sideways.
  */
+function getSameGroupTitleCellMetrics(title, chars) {
+  const bbox = title.getBBox();
+  const fontSize = getTermPageSelectedFontSizePx();
+  const width = bbox.width > 0 ? bbox.width : measureTermDisplayWidth(chars.join(""));
+  const right = bbox.width > 0
+    ? bbox.x + bbox.width
+    : Number.parseFloat(title.getAttribute("x")) || 0;
+  let advances = [];
+  try {
+    let previous = 0;
+    let count = 0;
+    for (const char of chars) {
+      count += char.length;
+      const prefix = title.getSubStringLength(0, count);
+      advances.push(prefix - previous);
+      previous = prefix;
+    }
+  } catch {
+    advances = [];
+  }
+  // Some SVG engines return zero advances for a just-rebuilt text node.
+  // Canvas is a measurement fallback only; drawing always stays in SVG.
+  if (advances.length !== chars.length || advances.some(w => !Number.isFinite(w) || w <= 0)) {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (ctx) {
+      ctx.font = `${fontSize}px "Secolo", serif`;
+      ctx.direction = "rtl";
+    }
+    advances = chars.map(char => Math.max(1, ctx?.measureText(char).width ?? 1));
+  }
+  const total = advances.reduce((sum, w) => sum + w, 0);
+  const scale = total > 0 ? width / total : 1;
+  return { right, widths: advances.map(w => w * scale), fontSize };
+}
+
+/** Draw a fresh SVG frame in the current title's own local coordinates. */
 function paintSameGroupTitleSwitchFrame(state) {
   const wrap = getSelectedTermWrap();
   const title = wrap?.querySelector(".sun-term");
   if (!title || state !== sameGroupTitleSwitchAnimation) return false;
 
-  const next = title.cloneNode(false);
-  next.removeAttribute("id");
+  if (state.metricsTitle !== title) {
+    state.metrics = getSameGroupTitleCellMetrics(title, state.chars);
+    state.metricsTitle = title;
+  }
+  const { right, widths, fontSize } = state.metrics;
+  const baseline = getSecoloTitleNudgePx();
+  const fill = getComputedStyle(title).fill || "var(--ink)";
+  const next = document.createElementNS(SVG_NS, "g");
   next.setAttribute("class", "sun-term-switch-frame");
   next.setAttribute("aria-hidden", "true");
-  next.setAttribute("y", String(getSecoloTitleNudgePx()));
-  next.style.fontFamily = '"Secolo", serif';
-  next.style.fontSize = `${getTermPageSelectedFontSizePx()}px`;
-  next.style.fontWeight = "normal";
-  next.style.fontVariationSettings = "normal";
-  next.style.fill = getComputedStyle(title).fill || "var(--ink)";
-  next.style.stroke = "none";
-  next.style.direction = "rtl";
   next.style.pointerEvents = "none";
-  next.style.opacity = "1";
-  next.textContent = state.frameText;
+
+  const createGlyph = () => {
+    const glyph = title.cloneNode(false);
+    glyph.removeAttribute("id");
+    glyph.setAttribute("class", "sun-term-switch-glyph");
+    glyph.style.fontFamily = '"Secolo", serif';
+    glyph.style.fontSize = `${fontSize}px`;
+    glyph.style.fontWeight = "normal";
+    glyph.style.fontVariationSettings = "normal";
+    glyph.style.fill = fill;
+    glyph.style.stroke = "none";
+    glyph.style.direction = "rtl";
+    glyph.style.pointerEvents = "none";
+    glyph.style.opacity = "1";
+    return glyph;
+  };
+
+  // The very last write frame is the exact natural title, ensuring an
+  // identical handoff (including kerning) to the authoritative SVG text.
+  if (state.phase === "write" && state.step === state.chars.length) {
+    const glyph = createGlyph();
+    glyph.setAttribute("y", String(baseline));
+    glyph.textContent = state.chars.join("");
+    next.appendChild(glyph);
+  } else {
+    let cellRight = right;
+    const cellHeight = fontSize * 4;
+    for (let i = 0; i < state.frameGlyphs.length; i++) {
+      const width = widths[i];
+      const cellLeft = cellRight - width;
+      const value = state.frameGlyphs[i];
+      // A nested SVG is the equivalent of the original overflow-hidden HTML
+      // cell. Even a wide random glyph remains inside its original slot.
+      if (value && !/\s/.test(value) && width > 0) {
+        const cell = document.createElementNS(SVG_NS, "svg");
+        cell.setAttribute("x", String(cellLeft));
+        cell.setAttribute("y", String(baseline - cellHeight / 2));
+        cell.setAttribute("width", String(width));
+        cell.setAttribute("height", String(cellHeight));
+        cell.setAttribute("overflow", "hidden");
+        const glyph = createGlyph();
+        glyph.setAttribute("x", String(width / 2));
+        glyph.setAttribute("y", String(cellHeight / 2));
+        glyph.setAttribute("text-anchor", "middle");
+        glyph.textContent = value;
+        cell.appendChild(glyph);
+        next.appendChild(cell);
+      }
+      cellRight = cellLeft;
+    }
+  }
   state.frameEl?.remove();
   wrap.appendChild(next);
   state.frameEl = next;
   return true;
 }
 
-function startSameGroupTitleSwitchAnimation(fromText, toText, token, onComplete) {
+function startSameGroupTitlePhaseAnimation(text, phase, token, onComplete) {
   clearSameGroupTitleSwitchAnimation();
-  const from = [...fromText];
-  const to = [...toText];
-  const frames = [fromText];
-  const noise = (char) => /\s/.test(char) ? char : randomScrambleGlyph();
-  // Hebrew is right-to-left: erase the trailing letters, then type the
-  // incoming title from its right edge, including the existing scramble noise.
-  for (let remaining = from.length; remaining >= 0; remaining--) {
-    frames.push(from.slice(0, remaining).map(noise).join(""));
-  }
-  for (let written = 0; written <= to.length; written++) {
-    frames.push(to.slice(0, written).join("") +
-      (written < to.length ? noise(to[written]) : ""));
+  const chars = [...text];
+  const noise = char => /\s/.test(char) ? char : randomScrambleGlyph();
+  const frames = [];
+  // Identical phases and per-letter hold to runTextSwitchErase/Write:
+  // one frame per letter, not elapsed-time sampling that skips steps.
+  if (phase === "erase") {
+    for (let remaining = chars.length; remaining >= 0; remaining--) {
+      frames.push(chars.slice(0, remaining).map(noise));
+    }
+  } else {
+    for (let written = 0; written <= chars.length; written++) {
+      const glyphs = chars.slice(0, written);
+      if (written < chars.length) glyphs.push(noise(chars[written]));
+      frames.push(glyphs);
+    }
   }
   const state = {
     token,
-    frameText: frames[0],
+    phase,
+    chars,
+    frameGlyphs: frames[0],
     frameEl: null,
-    frameId: null,
+    stepTimerId: null,
     timeoutId: null,
-    startTime: null,
+    metricsTitle: null,
+    metrics: null,
     step: 0,
   };
   sameGroupTitleSwitchAnimation = state;
@@ -4541,38 +4631,32 @@ function startSameGroupTitleSwitchAnimation(fromText, toText, token, onComplete)
   termPageEntranceLockScrollTop = viewport?.scrollTop ?? 0;
   viewport?.classList.add("is-term-font-scrambling");
 
-  // Keep the original typewriter cadence, with a minimum duration for short
-  // pairs so the transition still reads as an animation.
-  const stepMs = Math.max(18, 320 / Math.max(1, frames.length - 1));
+  const stepMs = 18; // Original font-scramble-transitions.js charStepMs.
   const finish = () => {
     if (state !== sameGroupTitleSwitchAnimation) return;
     clearSameGroupTitleSwitchAnimation();
     if (token === termPageFontScrambleToken) onComplete();
   };
-  const tick = (now) => {
+  const tick = () => {
     if (state !== sameGroupTitleSwitchAnimation) return;
     if (token !== termPageFontScrambleToken || focusState?.phase !== "locked") {
       clearSameGroupTitleSwitchAnimation();
       return;
     }
-    if (state.startTime == null) state.startTime = now;
-    const step = Math.min(frames.length - 1, Math.floor((now - state.startTime) / stepMs));
-    if (step !== state.step || !state.frameEl?.isConnected) {
-      state.step = step;
-      state.frameText = frames[step];
-      if (!paintSameGroupTitleSwitchFrame(state)) {
-        finish();
-        return;
-      }
-    }
-    if (step === frames.length - 1) {
+    state.step++;
+    if (state.step >= frames.length) {
       finish();
-    } else {
-      state.frameId = requestAnimationFrame(tick);
+      return;
     }
+    state.frameGlyphs = frames[state.step];
+    if (!paintSameGroupTitleSwitchFrame(state)) {
+      finish();
+      return;
+    }
+    state.stepTimerId = window.setTimeout(tick, stepMs);
   };
-  state.frameId = requestAnimationFrame(tick);
-  // Always release the real title if rAF is suspended or navigation interrupts.
+  state.stepTimerId = window.setTimeout(tick, stepMs);
+  // Always release the real title if a timer is suspended or navigation is interrupted.
   state.timeoutId = window.setTimeout(finish, Math.max(2000, stepMs * frames.length + 500));
 }
 
@@ -4902,7 +4986,7 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
   try {
     // The previous term becomes a censored sibling during the typewriter.
     startNewlyCensoredReveal(prevTermId);
-    startSameGroupTitleSwitchAnimation(oldText, newText, scrambleToken, finishTitleSwitch);
+    startSameGroupTitlePhaseAnimation(newText, "write", scrambleToken, finishTitleSwitch);
   } catch (error) {
     finishTitleSwitch();
     console.warn("Could not animate similar term title switch", error);
@@ -4921,19 +5005,53 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
 function startSameGroupTermSwitch(newTermIndex) {
   const group = groups[focusState?.activeIndex];
   const newTermId = group?.terms[newTermIndex]?.id ?? null;
-  // Drop hover/page-censor overlays before the scroll-to-top beat. While
-  // isTermNavigating() is true the scroll handler skips overlay rebuilds, so
-  // leaving them on desyncs the fixed SVG lift from the absolute censor layer.
+  // Drop hover/page-censor overlays before the scroll-to-top beat.
   detachSameObjectHoverForSwitch(newTermId);
+
+  const beginSwitch = () => {
+    const previousIndex = focusState?.clickedIndex;
+    const fromText = applyTypographyRules(group?.terms[previousIndex]?.name ?? "");
+    const toText = applyTypographyRules(group?.terms[newTermIndex]?.name ?? "");
+    const animate =
+      focusState?.phase === "locked" &&
+      termPageSelectedFontSettled &&
+      !termPageLayoutAnimActive &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+      fromText.trim() && toText.trim() && fromText !== toText;
+
+    if (!animate) {
+      applyInstantSameGroupTermSwitch(newTermIndex);
+      return;
+    }
+
+    // Erase while the outgoing term still owns its original row layout.
+    // Repack the related terms only when the title is empty, then write the
+    // new term inside its own final width. No outgoing ink can overlap a
+    // sibling that has already moved to the shorter incoming title's slot.
+    const token = termPageFontScrambleToken;
+    const switchAtEmpty = () => {
+      if (token !== termPageFontScrambleToken ||
+          focusState?.phase !== "locked" ||
+          focusState.clickedIndex !== previousIndex) return;
+      applyInstantSameGroupTermSwitch(newTermIndex);
+    };
+    try {
+      startSameGroupTitlePhaseAnimation(fromText, "erase", token, switchAtEmpty);
+    } catch (error) {
+      clearSameGroupTitleSwitchAnimation();
+      switchAtEmpty();
+      console.warn("Could not erase outgoing similar term", error);
+    }
+  };
 
   if (viewport && viewport.scrollTop > 0.5) {
     animateViewportScrollToTop(() => {
-      applyInstantSameGroupTermSwitch(newTermIndex);
       setNavigatingUI(false);
+      beginSwitch();
     });
     return;
   }
-  applyInstantSameGroupTermSwitch(newTermIndex);
+  beginSwitch();
 }
 
 function navigateToTerm(termId) {
