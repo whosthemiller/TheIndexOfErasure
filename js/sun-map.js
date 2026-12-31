@@ -4401,25 +4401,40 @@ function settleTermPageAfterSameGroupSwitch(layout) {
   }
 }
 
+/** A former censored sibling must become the real, visible SVG title. */
+function restoreSameGroupSelectedTitle(term) {
+  const wrap = getSelectedTermWrap();
+  const textEl = wrap?.querySelector(".sun-term");
+  if (!textEl || !term) return;
+
+  stopLetterShuffle(textEl);
+  textEl.textContent = applyTypographyRules(term.name);
+  wrap.classList.add("is-selected");
+  wrap.classList.remove("is-switch-prev-hidden", "is-newly-censored", "is-censoring");
+  wrap.removeAttribute("transform");
+  const censor = wrap.querySelector(".sun-term-censor");
+  if (censor) {
+    censor.classList.remove("is-censor-uncensoring", "is-censor-write-in-return");
+    for (const property of ["opacity", "animation", "transition", "transform"]) {
+      censor.style.removeProperty(property);
+    }
+  }
+  applySelectedTermDisplayFont(textEl);
+  updateTermHitArea(textEl, wrap.querySelector(".sun-term-hit"), censor);
+}
+
 function instantSettleSelectedTermAfterCut(layout) {
   const group = groups[focusState?.activeIndex];
   const selectedIndex = focusState?.clickedIndex ?? -1;
   const selectedTerm = group?.terms[selectedIndex];
   const textEl = getSelectedTermTextEl();
-  const wrap = getSelectedTermWrap();
 
   clearTermFontScrambleOverlay();
-
-  if (textEl) {
-    applySelectedTermDisplayFont(textEl);
-    updateTermHitArea(
-      textEl,
-      wrap?.querySelector(".sun-term-hit"),
-      wrap?.querySelector(".sun-term-censor")
-    );
-  }
-
   termPageSelectedFontSettled = true;
+
+  if (textEl && selectedTerm) {
+    restoreSameGroupSelectedTitle(selectedTerm);
+  }
 
   if (termPageInlineTermSwitch) {
     settleTermPageAfterSameGroupSwitch(layout);
@@ -4705,56 +4720,59 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
   const keepWrappedPreserve =
     termPagePreserveWrappedBlockSwitch && isTermPageSimilarBlockWrapped();
   afterSwitch({ keepWrappedPreserve });
-  const overlayShown = showTermFontScrambleOverlay();
-
-  if (!overlayShown) {
-    const settleToken = termPageFontScrambleToken;
-    requestAnimationFrame(() => {
-      if (settleToken !== termPageFontScrambleToken) return;
-      if (!focusState || focusState.phase !== "locked" || !currentLayout) return;
-      if (!termPageSelectedFontSettled) return;
+  // The animated HTML overlay is temporary. Always hand the title back to
+  // the SVG, including when geometry is unavailable or an animation is aborted.
+  let switchFinished = false;
+  let switchFallbackTimer = null;
+  const finishTitleSwitch = () => {
+    if (switchFinished) return;
+    switchFinished = true;
+    if (switchFallbackTimer != null) window.clearTimeout(switchFallbackTimer);
+    if (scrambleToken !== termPageFontScrambleToken) return;
+    clearTermFontScrambleOverlay();
+    if (focusState?.phase === "locked" && currentLayout) {
+      termPageSelectedFontSettled = true;
+      restoreSameGroupSelectedTitle(term);
+      syncTermPageEntranceScrollLock();
       resyncTermPageScrollHeaderAfterSwitch(currentLayout);
       syncTermHeaderPinState(currentLayout);
+    }
+    clearTermPagePreservedWrapAnchor();
+  };
+
+  try {
+    if (!showTermFontScrambleOverlay()) {
+      finishTitleSwitch();
+      return;
+    }
+
+    // Freeze against the final Secolo content so the SVG handoff has no jump.
+    termFontOverlayFrozenTop = null;
+    mountFontScrambleTerm(termFontOverlayTermEl, newText, "secolo");
+    syncTermFontOverlayPosition();
+    const syncedOverlayTop = parseFloat(termFontOverlayEl.style.top);
+    if (!Number.isFinite(syncedOverlayTop)) {
+      finishTitleSwitch();
+      return;
+    }
+    termFontOverlayFrozenTop = syncedOverlayTop;
+
+    // The previous term becomes a censored sibling during the typewriter.
+    startNewlyCensoredReveal(prevTermId);
+
+    // Recover even if an intervening render cancels the overlay's callback.
+    const expectedMs = estimateFontScrambleDuration("typewriter-erase", oldText + newText) / 2;
+    switchFallbackTimer = window.setTimeout(finishTitleSwitch, Math.max(2000, expectedMs * 3 + 500));
+    playFontScrambleTextSwitch(termFontOverlayTermEl, {
+      fromText: oldText,
+      toText: newText,
+      font: "secolo",
+      onComplete: finishTitleSwitch,
     });
-    return;
+  } catch (error) {
+    finishTitleSwitch();
+    console.warn("Could not animate similar term title switch", error);
   }
-
-  // Freeze the overlay's vertical anchor against the FINAL Secolo content so the
-  // handoff to the real SVG title at the end lands with no baseline jump. The
-  // empty-overlay freeze done by showTermFontScrambleOverlay() skips the mounted
-  // baseline-drift correction in computeTermFontOverlayTop().
-  termFontOverlayFrozenTop = null;
-  mountFontScrambleTerm(termFontOverlayTermEl, newText, "secolo");
-  syncTermFontOverlayPosition();
-  const syncedOverlayTop = parseFloat(termFontOverlayEl.style.top);
-  if (Number.isFinite(syncedOverlayTop)) termFontOverlayFrozenTop = syncedOverlayTop;
-
-  // The term we just left becomes a censored sibling. Reveal it uncensored first,
-  // then write its censor bar in across the title's typewriter animation.
-  startNewlyCensoredReveal(prevTermId);
-
-  playFontScrambleTextSwitch(termFontOverlayTermEl, {
-    fromText: oldText,
-    toText: newText,
-    font: "secolo",
-    onComplete: () => {
-      if (scrambleToken !== termPageFontScrambleToken) return;
-      clearTermFontScrambleOverlay();
-      // The earlier rAF resync ran while `is-term-font-scrambling` was set, so it
-      // nulled the header rest anchor without being able to recapture it. Now that
-      // the overlay (and scramble class) is cleared and the page is still at scroll
-      // origin, recapture so later scrolling pins the group at the correct spot.
-      if (
-        focusState?.phase === "locked" &&
-        currentLayout &&
-        termPageSelectedFontSettled
-      ) {
-        resyncTermPageScrollHeaderAfterSwitch(currentLayout);
-        syncTermHeaderPinState(currentLayout);
-      }
-      clearTermPagePreservedWrapAnchor();
-    },
-  });
 
   const settleToken = termPageFontScrambleToken;
   requestAnimationFrame(() => {
@@ -15260,7 +15278,7 @@ function applySelectedTermDisplayFont(textEl) {
   textEl.style.fontSize = `${getTermPageSelectedFontSizePx()}px`;
   textEl.style.fontWeight = "normal";
   textEl.style.fontVariationSettings = "normal";
-  getSelectedTermWrap()?.classList.add("is-display-font");
+  textEl.closest(".sun-term-wrap")?.classList.add("is-display-font");
 }
 
 function clearSelectedTermDisplayFont(textEl) {
@@ -15269,7 +15287,7 @@ function clearSelectedTermDisplayFont(textEl) {
   textEl.style.removeProperty("font-size");
   textEl.style.removeProperty("font-weight");
   textEl.style.removeProperty("font-variation-settings");
-  getSelectedTermWrap()?.classList.remove("is-display-font");
+  textEl.closest(".sun-term-wrap")?.classList.remove("is-display-font");
 }
 
 function scheduleSimilarLabelScramble(delayMs) {
