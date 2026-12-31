@@ -130,10 +130,10 @@ import {
   getMountedTermScreenBaselineY,
   initFontScrambleTransitions,
   mountFontScrambleTerm,
-  playFontScrambleTextSwitch,
   playFontScrambleTransition,
   setFontScrambleScale,
 } from "./font-scramble-transitions.js";
+import { randomScrambleGlyph } from "./scramble-glyphs.js";
 import {
   GRID,
   getGridColumnLeft,
@@ -1086,6 +1086,8 @@ let termPageFrozenSecoloBaselineScreenY = null;
 let termDisplayMeasureSvg = null;
 let termPageLayoutAnimFrame = null;
 let termPageLayoutAnimActive = false;
+/** Temporary SVG typewriter used only for a settled Secolo → Secolo switch. */
+let sameGroupTitleSwitchAnimation = null;
 /** Layout + censored push run in reverse during Secolo → Roobert exit before carousel. */
 let termPageLayoutReverse = false;
 /** When true, layout animation only runs censored push — not term X lerp. */
@@ -4466,6 +4468,114 @@ function restoreSameGroupSelectedTitle(term) {
   return textEl;
 }
 
+function clearSameGroupTitleSwitchAnimation() {
+  const state = sameGroupTitleSwitchAnimation;
+  if (!state) return;
+  sameGroupTitleSwitchAnimation = null;
+  if (state.frameId != null) cancelAnimationFrame(state.frameId);
+  if (state.timeoutId != null) window.clearTimeout(state.timeoutId);
+  state.frameEl?.remove();
+  viewport?.classList.remove("is-term-font-scrambling");
+}
+
+/** Draw in the same local coordinates and font as the actual settled title.
+ * The real title stays in the DOM for measurements; it is merely transparent.
+ * A new SVG node is used for each step, avoiding stale glyph layouts in Gecko.
+ */
+function paintSameGroupTitleSwitchFrame(state) {
+  const wrap = getSelectedTermWrap();
+  const title = wrap?.querySelector(".sun-term");
+  if (!title || state !== sameGroupTitleSwitchAnimation) return false;
+
+  const next = title.cloneNode(false);
+  next.removeAttribute("id");
+  next.setAttribute("class", "sun-term-switch-frame");
+  next.setAttribute("aria-hidden", "true");
+  next.setAttribute("y", String(getSecoloTitleNudgePx()));
+  next.style.fontFamily = '"Secolo", serif';
+  next.style.fontSize = `${getTermPageSelectedFontSizePx()}px`;
+  next.style.fontWeight = "normal";
+  next.style.fontVariationSettings = "normal";
+  next.style.fill = getComputedStyle(title).fill || "var(--ink)";
+  next.style.stroke = "none";
+  next.style.direction = "rtl";
+  next.style.pointerEvents = "none";
+  next.style.opacity = "1";
+  next.textContent = state.frameText;
+  state.frameEl?.remove();
+  wrap.appendChild(next);
+  state.frameEl = next;
+  return true;
+}
+
+function startSameGroupTitleSwitchAnimation(fromText, toText, token, onComplete) {
+  clearSameGroupTitleSwitchAnimation();
+  const from = [...fromText];
+  const to = [...toText];
+  const frames = [fromText];
+  const noise = (char) => /\s/.test(char) ? char : randomScrambleGlyph();
+  // Hebrew is right-to-left: erase the trailing letters, then type the
+  // incoming title from its right edge, including the existing scramble noise.
+  for (let remaining = from.length; remaining >= 0; remaining--) {
+    frames.push(from.slice(0, remaining).map(noise).join(""));
+  }
+  for (let written = 0; written <= to.length; written++) {
+    frames.push(to.slice(0, written).join("") +
+      (written < to.length ? noise(to[written]) : ""));
+  }
+  const state = {
+    token,
+    frameText: frames[0],
+    frameEl: null,
+    frameId: null,
+    timeoutId: null,
+    startTime: null,
+    step: 0,
+  };
+  sameGroupTitleSwitchAnimation = state;
+  if (!paintSameGroupTitleSwitchFrame(state)) {
+    clearSameGroupTitleSwitchAnimation();
+    onComplete();
+    return;
+  }
+  termPageEntranceLockScrollTop = viewport?.scrollTop ?? 0;
+  viewport?.classList.add("is-term-font-scrambling");
+
+  // Keep the original typewriter cadence, with a minimum duration for short
+  // pairs so the transition still reads as an animation.
+  const stepMs = Math.max(18, 320 / Math.max(1, frames.length - 1));
+  const finish = () => {
+    if (state !== sameGroupTitleSwitchAnimation) return;
+    clearSameGroupTitleSwitchAnimation();
+    if (token === termPageFontScrambleToken) onComplete();
+  };
+  const tick = (now) => {
+    if (state !== sameGroupTitleSwitchAnimation) return;
+    if (token !== termPageFontScrambleToken || focusState?.phase !== "locked") {
+      clearSameGroupTitleSwitchAnimation();
+      return;
+    }
+    if (state.startTime == null) state.startTime = now;
+    const step = Math.min(frames.length - 1, Math.floor((now - state.startTime) / stepMs));
+    if (step !== state.step || !state.frameEl?.isConnected) {
+      state.step = step;
+      state.frameText = frames[step];
+      if (!paintSameGroupTitleSwitchFrame(state)) {
+        finish();
+        return;
+      }
+    }
+    if (step === frames.length - 1) {
+      finish();
+    } else {
+      state.frameId = requestAnimationFrame(tick);
+    }
+  };
+  state.frameId = requestAnimationFrame(tick);
+  // Always release the real title if rAF is suspended or navigation interrupts.
+  state.timeoutId = window.setTimeout(finish, Math.max(2000, stepMs * frames.length + 500));
+}
+
 function instantSettleSelectedTermAfterCut(layout) {
   const group = groups[focusState?.activeIndex];
   const selectedIndex = focusState?.clickedIndex ?? -1;
@@ -4771,14 +4881,12 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
   const keepWrappedPreserve =
     termPagePreserveWrappedBlockSwitch && isTermPageSimilarBlockWrapped();
   afterSwitch({ keepWrappedPreserve });
-  // The animated HTML overlay is temporary. Always hand the title back to
-  // the SVG, including when geometry is unavailable or an animation is aborted.
+  // The final title remains in the SVG for layout; a separate SVG text node
+  // writes the Secolo transition without relying on HTML overlay geometry.
   let switchFinished = false;
-  let switchFallbackTimer = null;
   const finishTitleSwitch = () => {
     if (switchFinished) return;
     switchFinished = true;
-    if (switchFallbackTimer != null) window.clearTimeout(switchFallbackTimer);
     if (scrambleToken !== termPageFontScrambleToken) return;
     clearTermFontScrambleOverlay();
     if (focusState?.phase === "locked" && currentLayout) {
@@ -4792,23 +4900,9 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
   };
 
   try {
-    if (!positionSameGroupTitleSwitchOverlay(oldText, newText)) {
-      finishTitleSwitch();
-      return;
-    }
-
     // The previous term becomes a censored sibling during the typewriter.
     startNewlyCensoredReveal(prevTermId);
-
-    // Recover even if an intervening render cancels the overlay's callback.
-    const expectedMs = estimateFontScrambleDuration("typewriter-erase", oldText + newText) / 2;
-    switchFallbackTimer = window.setTimeout(finishTitleSwitch, Math.max(2000, expectedMs * 3 + 500));
-    playFontScrambleTextSwitch(termFontOverlayTermEl, {
-      fromText: oldText,
-      toText: newText,
-      font: "secolo",
-      onComplete: finishTitleSwitch,
-    });
+    startSameGroupTitleSwitchAnimation(oldText, newText, scrambleToken, finishTitleSwitch);
   } catch (error) {
     finishTitleSwitch();
     console.warn("Could not animate similar term title switch", error);
@@ -12475,6 +12569,7 @@ function stopTermPageLayoutAnimation() {
 }
 
 function clearTermFontScrambleOverlay() {
+  clearSameGroupTitleSwitchAnimation();
   abortFontScrambleTransition(termFontOverlayTermEl);
   termFontOverlayBaselineY = null;
   termFontOverlayFrozenTop = null;
@@ -13436,69 +13531,6 @@ function showTermFontScrambleOverlay() {
   termFontOverlayEl.hidden = false;
   termFontOverlayEl.removeAttribute("aria-hidden");
   viewport?.classList.add("is-term-font-scrambling");
-  return true;
-}
-
-/**
- * A settled Secolo-to-Secolo switch has different geometry from the entrance
- * scramble. Position its stage before measuring its glyphs: measuring a
- * fixed overlay whose top is still auto can yield an off-screen correction
- * (or no usable top at all) in Gecko. Reserve room for both terms so a longer
- * outgoing title is not cut off by the incoming title's width.
- */
-function positionSameGroupTitleSwitchOverlay(fromText, toText) {
-  const textEl = getSelectedTermTextEl();
-  const rayGroup = getFocusRayGroup();
-  if (!textEl || !rayGroup || !termFontOverlayEl || !termFontOverlayTermEl) {
-    return false;
-  }
-
-  const rect = textEl.getBoundingClientRect();
-  const anchor = getSelectedTermBaselineScreenPoint();
-  const renderedBaseline = getRenderedTermBaselineScreenY(rayGroup, textEl);
-  const baselineY = Number.isFinite(renderedBaseline)
-    ? renderedBaseline
-    : anchor?.y;
-  const right = rect.width > 0 && Number.isFinite(rect.right)
-    ? rect.right
-    : anchor?.x;
-  // Capture the visible SVG anchor first, then reveal the temporary layer
-  // and hide the SVG. Showing the layer also sets its current font scale.
-  if (!showTermFontScrambleOverlay()) return false;
-  const height = getFontScrambleAnchorHeight();
-  const inset = getFontScrambleBaselineInset();
-  if (![baselineY, right, height, inset].every(Number.isFinite) || height <= 0) {
-    return false;
-  }
-
-  // Give the fixed layer a real box before mounting or measuring HTML cells.
-  let width = Math.max(1, rect.width || 0);
-  let top = baselineY + inset - height;
-  const stage = termFontOverlayEl.style;
-  stage.left = `${right - width}px`;
-  stage.top = `${top}px`;
-  stage.width = `${width}px`;
-  stage.height = `${height}px`;
-
-  mountFontScrambleTerm(termFontOverlayTermEl, fromText, "secolo");
-  width = Math.max(width, termFontOverlayTermEl.offsetWidth || 0);
-  mountFontScrambleTerm(termFontOverlayTermEl, toText, "secolo");
-  width = Math.max(width, termFontOverlayTermEl.offsetWidth || 0);
-  stage.width = `${width}px`;
-  stage.left = `${right - width}px`;
-
-  // The stage is now on-screen, so the measured correction is relative to
-  // the actual mounted line, rather than the overlay's static position.
-  const measuredBaseline = getOverlayTrueBaselineScreenY(termFontOverlayTermEl);
-  if (Number.isFinite(measuredBaseline)) {
-    const correction = baselineY - measuredBaseline;
-    if (Math.abs(correction) < height) {
-      top += correction;
-      stage.top = `${top}px`;
-    }
-  }
-  termFontOverlayFrozenTop = top;
-  termFontOverlayFrozenTopStart = top;
   return true;
 }
 
@@ -18476,6 +18508,9 @@ function finalizeRender(layout) {
   repositionTimelineEventHint();
   repositionTimelineScrollHint();
   syncTimelineDragStripVisibility();
+  if (sameGroupTitleSwitchAnimation) {
+    paintSameGroupTitleSwitchFrame(sameGroupTitleSwitchAnimation);
+  }
   if (isTimelineTicksLoopDesired()) {
     startTimelineTicksLoop();
   } else {
