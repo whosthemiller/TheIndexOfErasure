@@ -4792,21 +4792,10 @@ function applyInstantSameGroupTermSwitch(newTermIndex) {
   };
 
   try {
-    if (!showTermFontScrambleOverlay()) {
+    if (!positionSameGroupTitleSwitchOverlay(oldText, newText)) {
       finishTitleSwitch();
       return;
     }
-
-    // Freeze against the final Secolo content so the SVG handoff has no jump.
-    termFontOverlayFrozenTop = null;
-    mountFontScrambleTerm(termFontOverlayTermEl, newText, "secolo");
-    syncTermFontOverlayPosition();
-    const syncedOverlayTop = parseFloat(termFontOverlayEl.style.top);
-    if (!Number.isFinite(syncedOverlayTop)) {
-      finishTitleSwitch();
-      return;
-    }
-    termFontOverlayFrozenTop = syncedOverlayTop;
 
     // The previous term becomes a censored sibling during the typewriter.
     startNewlyCensoredReveal(prevTermId);
@@ -13447,6 +13436,69 @@ function showTermFontScrambleOverlay() {
   termFontOverlayEl.hidden = false;
   termFontOverlayEl.removeAttribute("aria-hidden");
   viewport?.classList.add("is-term-font-scrambling");
+  return true;
+}
+
+/**
+ * A settled Secolo-to-Secolo switch has different geometry from the entrance
+ * scramble. Position its stage before measuring its glyphs: measuring a
+ * fixed overlay whose top is still auto can yield an off-screen correction
+ * (or no usable top at all) in Gecko. Reserve room for both terms so a longer
+ * outgoing title is not cut off by the incoming title's width.
+ */
+function positionSameGroupTitleSwitchOverlay(fromText, toText) {
+  const textEl = getSelectedTermTextEl();
+  const rayGroup = getFocusRayGroup();
+  if (!textEl || !rayGroup || !termFontOverlayEl || !termFontOverlayTermEl) {
+    return false;
+  }
+
+  const rect = textEl.getBoundingClientRect();
+  const anchor = getSelectedTermBaselineScreenPoint();
+  const renderedBaseline = getRenderedTermBaselineScreenY(rayGroup, textEl);
+  const baselineY = Number.isFinite(renderedBaseline)
+    ? renderedBaseline
+    : anchor?.y;
+  const right = rect.width > 0 && Number.isFinite(rect.right)
+    ? rect.right
+    : anchor?.x;
+  // Capture the visible SVG anchor first, then reveal the temporary layer
+  // and hide the SVG. Showing the layer also sets its current font scale.
+  if (!showTermFontScrambleOverlay()) return false;
+  const height = getFontScrambleAnchorHeight();
+  const inset = getFontScrambleBaselineInset();
+  if (![baselineY, right, height, inset].every(Number.isFinite) || height <= 0) {
+    return false;
+  }
+
+  // Give the fixed layer a real box before mounting or measuring HTML cells.
+  let width = Math.max(1, rect.width || 0);
+  let top = baselineY + inset - height;
+  const stage = termFontOverlayEl.style;
+  stage.left = `${right - width}px`;
+  stage.top = `${top}px`;
+  stage.width = `${width}px`;
+  stage.height = `${height}px`;
+
+  mountFontScrambleTerm(termFontOverlayTermEl, fromText, "secolo");
+  width = Math.max(width, termFontOverlayTermEl.offsetWidth || 0);
+  mountFontScrambleTerm(termFontOverlayTermEl, toText, "secolo");
+  width = Math.max(width, termFontOverlayTermEl.offsetWidth || 0);
+  stage.width = `${width}px`;
+  stage.left = `${right - width}px`;
+
+  // The stage is now on-screen, so the measured correction is relative to
+  // the actual mounted line, rather than the overlay's static position.
+  const measuredBaseline = getOverlayTrueBaselineScreenY(termFontOverlayTermEl);
+  if (Number.isFinite(measuredBaseline)) {
+    const correction = baselineY - measuredBaseline;
+    if (Math.abs(correction) < height) {
+      top += correction;
+      stage.top = `${top}px`;
+    }
+  }
+  termFontOverlayFrozenTop = top;
+  termFontOverlayFrozenTopStart = top;
   return true;
 }
 
